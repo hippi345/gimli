@@ -1313,8 +1313,14 @@ impl AugmentationData {
         let rest = &mut input.split(aug_data_len)?;
         let mut augmentation_data = AugmentationData::default();
         if let Some(encoding) = augmentation.lsda {
-            let lsda = parse_encoded_pointer(encoding, encoding_parameters, rest)?;
-            augmentation_data.lsda = Some(lsda);
+            let mut peek = rest.clone();
+            let offset = parse_encoded_value(encoding, encoding_parameters, &mut peek)?;
+            if offset == 0 {
+                parse_encoded_value(encoding, encoding_parameters, rest)?;
+            } else {
+                let lsda = parse_encoded_pointer(encoding, encoding_parameters, rest)?;
+                augmentation_data.lsda = Some(lsda);
+            }
         }
         Ok(augmentation_data)
     }
@@ -7474,6 +7480,50 @@ mod tests {
         let result = parse_fde(section, input, |_, _, _| Ok(cie.clone()));
         assert_eq!(result, Ok(fde));
         assert_eq!(*input, EndianSlice::new(&rest, LittleEndian));
+    }
+
+    #[test]
+    fn test_eh_frame_fde_null_lsda_pcrel_encoding() {
+        // Reproduction from https://github.com/gimli-rs/gimli/issues/963
+        let data = [
+            // CIE: version 1, "zLR", LSDA and FDE pointers are pcrel | sdata4.
+            20, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 0x78, 16, 2, 0x1b, 0x1b, 0, 0, 0,
+            0, 0,
+            // FDE: address, length, then 4 bytes of augmentation data with a null LSDA pointer.
+            20, 0, 0, 0, 28, 0, 0, 0, 0, 0x10, 0, 0, 16, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let section = EhFrame::new(&data, LittleEndian);
+        let bases = BaseAddresses::default().set_eh_frame(0x1000);
+        let fde = section
+            .fde_for_address(&bases, 0x2020, EhFrame::cie_from_offset)
+            .unwrap();
+        assert_eq!(fde.lsda(), None);
+    }
+
+    #[test]
+    fn test_eh_frame_fde_nonzero_lsda_pcrel_encoding() {
+        let data = [
+            // CIE: version 1, "zLR", LSDA and FDE pointers are pcrel | sdata4.
+            20, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 0x78, 16, 2, 0x1b, 0x1b, 0, 0, 0,
+            0, 0,
+            // FDE: LSDA pointer offset is 0x100 (non-zero, little-endian sdata4).
+            20, 0, 0, 0, 28, 0, 0, 0, 0, 0x10, 0, 0, 16, 0, 0, 0, 4, 0, 0x01, 0, 0, 0, 0,
+            0,
+        ];
+        let lsda_field_offset = 41_u64;
+        let lsda_offset = 0x100_u64;
+
+        let section = EhFrame::new(&data, LittleEndian);
+        let bases = BaseAddresses::default().set_eh_frame(0x1000);
+        let fde = section
+            .fde_for_address(&bases, 0x2020, EhFrame::cie_from_offset)
+            .unwrap();
+        let expected = 0x1000 + lsda_field_offset + lsda_offset;
+        assert_eq!(
+            fde.lsda(),
+            Some(Pointer::Direct(expected)),
+            "expected LSDA at {expected:#x}"
+        );
     }
 
     #[test]
